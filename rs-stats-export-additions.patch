@@ -1,0 +1,286 @@
+--- /dev/null
++++ b/src/xrEngine/RsStatsFormat.hpp
+@@ -0,0 +1,101 @@
++#pragma once
++#include <cmath>
++#include <cstddef>
++#include <deque>
++#include <iomanip>
++#include <locale>
++#include <ostream>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace RsStatsFormat
++{
++inline void Quoted(std::ostream& out, std::string_view text)
++{
++    constexpr char hex[] = "0123456789abcdef";
++    for (out.put('"'); !text.empty();)
++    {
++        const auto c = static_cast<unsigned char>(text.front());
++        if (c == '"' || c == '\\')
++        {
++            out.put('\\');
++            out.put(static_cast<char>(c));
++        }
++        else if (c >= 32 && c < 128)
++            out.put(static_cast<char>(c));
++        else
++        {
++            unsigned width = (c >= 0xc2 && c <= 0xdf) ? 2 : (c >= 0xe0 && c <= 0xef) ? 3 :
++                (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
++            bool valid = width != 0 && text.size() >= width;
++            for (unsigned j = 1; valid && j < width; ++j)
++            {
++                const auto next = static_cast<unsigned char>(text[j]);
++                if (next < 0x80 || next > 0xbf ||
++                    (j == 1 && ((c == 0xe0 && next < 0xa0) || (c == 0xed && next > 0x9f) ||
++                                 (c == 0xf0 && next < 0x90) || (c == 0xf4 && next > 0x8f))))
++                    valid = false;
++            }
++            if (valid)
++            {
++                out.write(text.data(), width);
++                text.remove_prefix(width);
++                continue;
++            }
++            out << "\\u00" << hex[c >> 4] << hex[c & 15];
++        }
++        text.remove_prefix(1);
++    }
++    out.put('"');
++}
++inline void Number(std::ostream& out, double v)
++{
++    if (std::isfinite(v)) out << v;
++    else out << "null";
++}
++template<class LineFn>
++std::string Encode(unsigned frame, long long elapsedMs, double frameDeltaMs, double smoothFps, LineFn&& forEach)
++{
++    std::ostringstream out;
++    out.imbue(std::locale::classic());
++    out << std::setprecision(9) << "{\"schema\":1,\"frame\":" << frame
++        << ",\"elapsed_ms\":" << elapsedMs << ",\"frame_delta_ms\":";
++    Number(out, frameDeltaMs);
++    out << ",\"fps_smoothed\":";
++    Number(out, smoothFps);
++    out << ",\"lines\":[";
++    bool first = true;
++    forEach([&](std::string_view text)
++    {
++        if (!first) out.put(',');
++        first = false;
++        Quoted(out, text);
++    });
++    out << "]}\n";
++    return out.str();
++}
++
++class Buffer
++{
++    std::size_t bytes{};
++    std::deque<std::string> rows;
++public:
++    static constexpr std::size_t MaxRows = 300;
++    static constexpr std::size_t MaxBytes = 4 * 1024 * 1024;
++    void Clear() { rows.clear(); bytes = 0; }
++    void Add(std::string row)
++    {
++        if (row.empty() || row.size() > MaxBytes) return;
++        while (!rows.empty() && (rows.size() >= MaxRows || row.size() > MaxBytes - bytes))
++        {
++            bytes -= rows.front().size();
++            rows.pop_front();
++        }
++        bytes += row.size();
++        rows.emplace_back(std::move(row));
++    }
++    const auto& Rows() const { return rows; }
++};
++} // namespace RsStatsFormat
+--- a/src/xrEngine/GameFont.h
++++ b/src/xrEngine/GameFont.h
+@@ -29,0 +30,1 @@
++    friend class CStats;
+--- a/src/xrEngine/Stats.h
++++ b/src/xrEngine/Stats.h
+@@ -51,0 +52,3 @@
++
++void SetRsStatsRecording(bool enabled);
++void ExportRsStats();
+--- a/src/xrEngine/Stats.cpp
++++ b/src/xrEngine/Stats.cpp
+@@ -2,0 +3,5 @@
++#include "RsStatsFormat.hpp"
++#include <algorithm>
++#include <chrono>
++#include <filesystem>
++#include <fstream>
+@@ -85,0 +91,106 @@
++
++namespace
++{
++using RsClock = std::chrono::steady_clock;
++struct RsStatsSession
++{
++    RsStatsFormat::Buffer buffer;
++    RsClock::time_point start{};
++    RsClock::time_point next{};
++    bool recording = false;
++    bool pendingExport = false;
++};
++RsStatsSession& RsSession()
++{
++    static RsStatsSession session;
++    return session;
++}
++
++void WriteRsStats(const RsStatsFormat::Buffer& buffer)
++{
++    if (buffer.Rows().empty())
++    {
++        Msg("! rs_stats: no rendered samples to export");
++        return;
++    }
++    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::system_clock::now().time_since_epoch()).count();
++    static unsigned sequence{};
++    string_path filename{};
++    xr_sprintf(filename, "rs_stats_%lld_%u.jsonl", static_cast<long long>(now), ++sequence);
++    string_path path{};
++    if (!FS.update_path(path, "$logs$", filename, false))
++    {
++        Msg("! rs_stats: $logs$ folder is unavailable");
++        return;
++    }
++    std::string native(path);
++#ifdef __ANDROID__
++    std::replace(native.begin(), native.end(), '\\', '/');
++#endif
++    const auto finalPath = std::filesystem::u8path(native);
++    auto temporary = finalPath;
++    temporary += ".tmp";
++    std::ofstream out(temporary, std::ios::out | std::ios::binary | std::ios::trunc);
++    if (!out)
++    {
++        Msg("! rs_stats: cannot open export file in $logs$");
++        return;
++    }
++    for (const auto& row : buffer.Rows())
++        out.write(row.data(), row.size());
++    out.close();
++    std::error_code ec;
++    if (out)
++    {
++        std::filesystem::rename(temporary, finalPath, ec);
++        if (!ec)
++        {
++            Msg("* rs_stats: exported %zu samples to %s", buffer.Rows().size(), path);
++            return;
++        }
++    }
++    std::filesystem::remove(temporary, ec);
++    Msg("! rs_stats: export failed; samples remain in memory");
++}
++}
++
++void SetRsStatsRecording(bool enabled)
++{
++    auto& session = RsSession();
++    if (enabled == session.recording)
++        return;
++    session.recording = enabled;
++    if (enabled)
++    {
++        session.buffer.Clear();
++        session.start = session.next = RsClock::now();
++        psDeviceFlags.set(rsStatistic, true);
++        Msg("* rs_stats: capture started, one sample per second");
++    }
++    else
++    {
++        session.pendingExport = false;
++        WriteRsStats(session.buffer);
++    }
++}
++
++void ExportRsStats()
++{
++    auto& session = RsSession();
++    if (!session.buffer.Rows().empty())
++    {
++        WriteRsStats(session.buffer);
++        return;
++    }
++    if (!psDeviceFlags.test(rsStatistic))
++    {
++        Msg("! rs_stats: turn rs_stats on before exporting a snapshot");
++        return;
++    }
++    if (!session.recording)
++        session.start = RsClock::now();
++    session.pendingExport = true;
++    Msg("* rs_stats: exporting the next rendered statistics snapshot");
++}
++
+@@ -102,0 +214,1 @@
++        const auto firstStatLine = font.strings.size();
+@@ -132,0 +245,22 @@
++
++        auto& session = RsSession();
++        if (session.recording || session.pendingExport)
++        {
++            const auto now = RsClock::now();
++            if (session.pendingExport || now >= session.next)
++            {
++                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - session.start).count();
++                session.buffer.Add(RsStatsFormat::Encode(Device.dwFrame, elapsed,
++                    Device.fTimeDeltaReal * 1000.0, Device.GetStats().fFPS, [&](auto append)
++                    {
++                        for (auto i = firstStatLine; i < font.strings.size(); ++i)
++                            append(font.strings[i].string);
++                    }));
++                session.next = now + std::chrono::seconds(1);
++                if (session.pendingExport)
++                {
++                    session.pendingExport = false;
++                    WriteRsStats(session.buffer);
++                }
++            }
++        }
+--- a/src/xrEngine/xr_ioc_cmd.cpp
++++ b/src/xrEngine/xr_ioc_cmd.cpp
+@@ -2,0 +3,1 @@
++#include "Stats.h"
+@@ -61,0 +63,24 @@
++class CCC_RSStatsCapture : public IConsole_Command
++{
++public:
++    CCC_RSStatsCapture(pcstr name) : IConsole_Command(name) {}
++    void Execute(pcstr args) override
++    {
++        if (!xr_strcmp(args, "on")) SetRsStatsRecording(true);
++        else if (!xr_strcmp(args, "off")) SetRsStatsRecording(false);
++        else InvalidSyntax();
++    }
++    void Info(TInfo& text) override { xr_strcpy(text, "on/off (off exports the capture)"); }
++};
++
++class CCC_RSStatsExport : public IConsole_Command
++{
++public:
++    CCC_RSStatsExport(pcstr name) : IConsole_Command(name) { bEmptyArgsHandled = true; }
++    void Execute(pcstr args) override
++    {
++        if (args && *args) { InvalidSyntax(); return; }
++        ExportRsStats();
++    }
++};
++
+@@ -771,0 +797,2 @@
++    CMD1(CCC_RSStatsCapture, "rs_stats_capture");
++    CMD1(CCC_RSStatsExport, "rs_stats_export");

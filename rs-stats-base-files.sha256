@@ -1,0 +1,4 @@
+9ff3b9ddebe49e2eaeb17547376d8b257ed880413def85279660d30a5a21646d  src/xrEngine/GameFont.h
+50afdd975dd075ffe6e972296d6088bc27c2594ddcfa021b3b42d28f0ad09033  src/xrEngine/Stats.h
+f687ca599fdbb9125e07247cb55b5b15130870081855380a2713c8a5b0fb83e5  src/xrEngine/Stats.cpp
+d916e48b0bd812d788e24715b3b1e1f3accb23975d2c41f1e46c27996383d6fa  src/xrEngine/xr_ioc_cmd.cpp
