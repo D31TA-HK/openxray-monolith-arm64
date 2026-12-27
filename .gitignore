@@ -1,0 +1,20 @@
+# Keep this starter repository source-and-documentation only.
+*.apk
+*.aab
+*.so
+*.keystore
+*.jks
+*.log
+*.db*
+*.xdb*
+*.scop
+*.dds
+*.ogf
+*.omf
+local.properties
+.env
+.toolchains/
+.gradle/
+.cxx/
+build/
+gamedata/
